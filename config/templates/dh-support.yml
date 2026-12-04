@@ -1,0 +1,5 @@
+database_path: "{datadir}/candidate.sqlite"
+render_distance: 512
+generate_new_chunks: false
+generate_new_chunks_warning: false
+scheduler_threads: 2

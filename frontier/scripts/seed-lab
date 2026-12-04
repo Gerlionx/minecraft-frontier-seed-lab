@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+CONFIG_FILE="${SEED_LAB_CONFIG:-$PROJECT_ROOT/frontier/config.env}"
+if [[ -f "$CONFIG_FILE" ]]; then
+  set -a
+  source "$CONFIG_FILE"
+  set +a
+fi
+ROOT="${SEED_LAB_DATA_DIR:-$PROJECT_ROOT/frontier}"
+SERVER="${SEED_LAB_SERVER_DIR:-$ROOT/server}"
+DATAPACKS="${SEED_LAB_DATAPACKS_DIR:-$ROOT/datapacks}"
+CANDIDATES="${SEED_LAB_CANDIDATES_DIR:-$ROOT/candidates}"
+REGISTRY="${SEED_LAB_REGISTRY:-$ROOT/candidates.tsv}"
+STATE="${SEED_LAB_STATE_DIR:-$ROOT/state}"
+PAPER_JAR="${SEED_LAB_PAPER_JAR:-$SERVER/paper-26.1.2-74.jar}"
+JAVA="${SEED_LAB_JAVA:-}"
+if [[ -z "$JAVA" ]]; then
+  if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
+    JAVA="$JAVA_HOME/bin/java"
+  elif [[ -x "$HOME/.local/share/PrismLauncher/java/java-runtime-epsilon/bin/java" ]]; then
+    JAVA="$HOME/.local/share/PrismLauncher/java/java-runtime-epsilon/bin/java"
+  else
+    JAVA="$(command -v java || true)"
+  fi
+fi
+JAVA_XMS="${SEED_LAB_JAVA_XMS:-1G}"
+JAVA_XMX="${SEED_LAB_JAVA_XMX:-5G}"
+MINECRAFT_HOST="${SEED_LAB_MINECRAFT_HOST:-127.0.0.1}"
+MINECRAFT_PORT="${SEED_LAB_MINECRAFT_PORT:-25565}"
+BLUEMAP_HOST="${SEED_LAB_BLUEMAP_HOST:-127.0.0.1}"
+BLUEMAP_PORT="${SEED_LAB_BLUEMAP_PORT:-8100}"
+MAX_RADIUS_BLOCKS="${SEED_LAB_MAX_RADIUS_BLOCKS:-2048}"
+[[ "$MAX_RADIUS_BLOCKS" =~ ^[0-9]+$ ]] && (( MAX_RADIUS_BLOCKS >= 512 )) || { echo 'SEED_LAB_MAX_RADIUS_BLOCKS must be an integer of at least 512.' >&2; exit 2; }
+[[ "$MINECRAFT_PORT" =~ ^[0-9]+$ && "$BLUEMAP_PORT" =~ ^[0-9]+$ ]] || { echo 'Configured ports must be numeric.' >&2; exit 2; }
+FIFO="$STATE/server.stdin"
+PIDFILE="$STATE/server.pid"
+ACTIVE_RADIUS="$STATE/active-radius-blocks"
+LOG="${SEED_LAB_LOG_FILE:-$ROOT/logs/paper-console.log}"
+PROPERTIES="$SERVER/server.properties"
+
+usage() {
+  cat <<'HELP'
+Usage: ./frontier/scripts/seed-lab COMMAND [ARGS]
+
+  list                         List seed candidates and prepared worlds
+  create ID [SEED] [RADIUS]    Stage packs for a new world; default radius is configured maximum
+  maps-config ID               Create or repair candidate BlueMap map configs
+  select ID                    Select a prepared world (server must be stopped)
+  start                        Start selected Paper world in the background
+  stop                         Send Paper's clean 'stop' command
+  send COMMAND...              Send an operator command to Paper's console
+  status                       Show server status and selected map URL
+  boundary                     Apply the selected candidate's square world border
+  pregenerate [RADIUS]         Freeze BlueMap; start Overworld Chunky square (blocks)
+  progress                     Show Overworld Chunky and DH progress in the Paper log
+  pause | resume | cancel      Control the current Chunky task
+  render                       Unfreeze and update the Overworld BlueMap map
+  nether-pregenerate [RADIUS]  Freeze Nether BlueMap; start Nether-only Chunky square
+  nether-progress              Show Nether Chunky and Nether BlueMap progress
+  nether-pause | nether-resume Pause or resume Nether Chunky
+  nether-cancel                Cancel Nether Chunky; keep completed chunks
+  nether-render                Unfreeze and update the Nether BlueMap map
+  retain ID                    Mark a world as retained
+  rename OLD_ID NEW_ID         Rename a stopped candidate and preserve its caches
+  remove ID                    Delete one candidate/world/cache after typing DELETE ID
+  ui                           Open the interactive seed-lab console
+
+Paper console output: frontier/logs/paper-console.log
+Browser map: configured in frontier/config.env (default http://127.0.0.1:8100/)
+HELP
+}
+
+server_is_running() {
+  if [[ -f "$PIDFILE" ]]; then
+    local pid
+    pid=$(<"$PIDFILE")
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  ss -ltn "( sport = :$MINECRAFT_PORT )" | rg -q LISTEN
+}
+
+send_console() {
+  if ! server_is_running; then
+    printf '%s\n' 'Paper is not running.' >&2
+    return 1
+  fi
+  if [[ ! -p "$FIFO" ]]; then
+    printf '%s\n' 'Paper was started outside seed-lab; enter this command in its console instead.' >&2
+    return 1
+  fi
+  printf '%s\n' "$*" > "$FIFO"
+}
+
+candidate_line() {
+  awk -F'|' -v id="$1" '$1 == id {print; found=1} END {if (!found) exit 1}' "$REGISTRY"
+}
+
+candidate_field() {
+  local record
+  record=$(candidate_line "$1") || return 1
+  awk -F'|' '{print $'"$2"'}' <<< "$record"
+}
+
+selected_id() {
+  sed -n 's/^level-name=//p' "$PROPERTIES" | head -n 1
+}
+
+candidate_radius() {
+  local id="${1:-$(selected_id)}"
+  sed -n 's/^radius_blocks=//p' "$CANDIDATES/$id.meta" | head -n 1
+}
+
+active_radius() {
+  if [[ -f "$ACTIVE_RADIUS" ]]; then
+    cat "$ACTIVE_RADIUS"
+  else
+    candidate_radius "$1"
+  fi
+}
+
+map_id() {
+  printf '%s' "${1//-/_}"
+}
+
+update_property() {
+  local key="$1" value="$2" temp
+  temp=$(mktemp "$SERVER/.properties.XXXXXX")
+  awk -v key="$key" -v value="$value" 'index($0, key "=") == 1 {print key "=" value; found=1; next} {print} END {if (!found) print key "=" value}' "$PROPERTIES" > "$temp"
+  mv "$temp" "$PROPERTIES"
+}
+
+copy_map_configs() {
+  local id="$1" map
+  map=$(map_id "$id")
+  local map_dir="$SERVER/plugins/BlueMap/maps"
+  mkdir -p "$map_dir"
+  for dimension in overworld nether end; do
+    local source suffix name target
+    case "$dimension" in
+      overworld) source="$map_dir/pilot-technical-0.conf"; suffix=""; name="Overworld" ;;
+      nether) source="$map_dir/pilot-technical-0-nether.conf"; suffix="_nether"; name="Nether" ;;
+      end) source="$map_dir/pilot-technical-0-end.conf"; suffix="_end"; name="End" ;;
+    esac
+    target="$map_dir/${map}${suffix}.conf"
+    [[ -f "$target" ]] && continue
+    if [[ -f "$source" && "$source" != "$target" ]]; then
+      sed -e "s/world: \"pilot-technical-0\"/world: \"$id\"/" \
+          -e "s/name: \"Technical Pilot (${name})\"/name: \"${id} (${name})\"/" \
+          "$source" > "$target"
+    else
+      local dimension_id
+      case "$dimension" in
+        overworld) dimension_id="minecraft:overworld" ;;
+        nether) dimension_id="minecraft:the_nether" ;;
+        end) dimension_id="minecraft:the_end" ;;
+      esac
+      printf 'world: "%s"\ndimension: "%s"\nname: "%s (%s)"\n' \
+        "$id" "$dimension_id" "$id" "$name" > "$target"
+    fi
+  done
+}
+
+repair_map_configs() {
+  local id="${1:-}"
+  [[ -f "$CANDIDATES/$id.meta" && -d "$SERVER/$id/datapacks" ]] || { echo "Candidate $id is not prepared; create it first." >&2; return 2; }
+  copy_map_configs "$id"
+  printf 'BlueMap map configs are present for %s (Overworld, Nether, End). Reload BlueMap in Paper to apply them.\n' "$id"
+}
+
+list_candidates() {
+  printf '%-24s %-22s %-10s %-12s %-12s\n' ID SEED RADIUS_BLOCKS KIND STATUS
+  while IFS='|' read -r id seed radius kind || [[ -n "${id:-}" ]]; do
+    [[ -z "${id:-}" || "$id" == \#* ]] && continue
+    local status=not-created
+    if [[ -f "$CANDIDATES/$id.meta" ]]; then
+      status=$(sed -n 's/^status=//p' "$CANDIDATES/$id.meta" | head -n1)
+      if [[ "$status" != retained ]]; then
+        [[ -f "$SERVER/$id/level.dat" ]] && status=generated
+        [[ "$(selected_id)" == "$id" ]] && status=selected
+      fi
+    fi
+    printf '%-24s %-22s %-10s %-12s %-12s\n' "$id" "$seed" "$radius" "$kind" "$status"
+  done < "$REGISTRY"
+}
+
+create_candidate() {
+  local id="${1:-}" seed="${2:-}" radius="${3:-}"
+  [[ "$id" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || { echo 'ID must use lowercase letters, digits, hyphens or underscores.' >&2; return 2; }
+  local known=0 record kind
+  if record=$(candidate_line "$id" 2>/dev/null); then
+    known=1
+    local registered_seed registered_radius
+    IFS='|' read -r _ registered_seed registered_radius kind <<< "$record"
+    [[ -z "$seed" ]] && seed="$registered_seed"
+    [[ -z "$radius" ]] && radius="$registered_radius"
+    [[ "$seed" == "$registered_seed" ]] || { echo 'Seed differs from the registered seed; choose a new ID.' >&2; return 2; }
+  fi
+  [[ -n "$seed" && "$seed" =~ ^-?[0-9]+$ ]] || { echo 'Provide a signed numeric Minecraft seed.' >&2; return 2; }
+  [[ -n "$radius" ]] || radius="$MAX_RADIUS_BLOCKS"
+  [[ "$radius" =~ ^[0-9]+$ ]] && (( radius >= 128 && radius <= MAX_RADIUS_BLOCKS )) || { echo "Radius must be 128..$MAX_RADIUS_BLOCKS blocks; no pregeneration starts during create." >&2; return 2; }
+  [[ ! -e "$SERVER/$id/level.dat" ]] || { echo "World $id already exists; refusing to overwrite it." >&2; return 2; }
+  [[ ! -e "$CANDIDATES/$id.meta" ]] || { echo "Candidate $id is already staged." >&2; return 2; }
+  mkdir -p "$SERVER/$id/datapacks" "$CANDIDATES" "$SERVER/plugins/BlueMap/maps" "$SERVER/plugins/DHSupport"
+  cp "$DATAPACKS/Terralith_26.1_v2.6.2.zip" "$SERVER/$id/datapacks/"
+  cp "$DATAPACKS/tectonic_3.0.22.zip" "$SERVER/$id/datapacks/"
+  copy_map_configs "$id"
+  printf 'id=%s\nseed=%s\nradius_blocks=%s\nkind=%s\nstatus=prepared\n' "$id" "$seed" "$radius" "${kind:-custom}" > "$CANDIDATES/$id.meta"
+  if (( known == 0 )); then
+    printf '%s|%s|%s|custom\n' "$id" "$seed" "$radius" >> "$REGISTRY"
+  fi
+  printf 'Prepared %s (seed %s). Packs are staged; no chunks were generated.\n' "$id" "$seed"
+}
+
+select_candidate() {
+  local id="${1:-}" seed
+  [[ -f "$CANDIDATES/$id.meta" && -d "$SERVER/$id/datapacks" ]] || { echo "Candidate $id is not prepared; use create first." >&2; return 2; }
+  if server_is_running; then echo 'Stop Paper cleanly before switching candidates.' >&2; return 2; fi
+  seed=$(sed -n 's/^seed=//p' "$CANDIDATES/$id.meta" | head -n1)
+  mkdir -p "$STATE"
+  update_property level-name "$id"
+  update_property level-seed "$seed"
+  candidate_radius "$id" > "$ACTIVE_RADIUS"
+  local dhconfig="$SERVER/plugins/DHSupport/config.yml"
+  if [[ -f "$dhconfig" ]]; then
+    sed -i "s|^database_path:.*|database_path: \"{datadir}/${id}.sqlite\"|" "$dhconfig"
+  fi
+  printf 'Selected %s with seed %s. Server remains stopped.\n' "$id" "$seed"
+}
+
+rename_candidate() {
+  local old="${1:-}" new="${2:-}" old_map new_map meta tmp
+  [[ "$old" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ && "$new" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]] || { echo 'IDs must use lowercase letters, digits, hyphens or underscores.' >&2; return 2; }
+  [[ "$old" != "$new" && -f "$CANDIDATES/$old.meta" ]] || { echo 'Source candidate is missing or IDs are unchanged.' >&2; return 2; }
+  if server_is_running; then echo 'Stop Paper before renaming a candidate.' >&2; return 2; fi
+  if candidate_line "$new" >/dev/null 2>&1 || [[ -e "$CANDIDATES/$new.meta" || -e "$SERVER/$new" ]]; then
+    echo "Candidate $new already exists." >&2; return 2
+  fi
+  old_map=$(map_id "$old"); new_map=$(map_id "$new"); meta="$CANDIDATES/$old.meta"
+  [[ ! -e "$SERVER/web/maps/$new_map" ]] || { echo "BlueMap cache for $new already exists." >&2; return 2; }
+
+  if [[ -d "$SERVER/$old" ]]; then mv -- "$SERVER/$old" "$SERVER/$new"; fi
+  mv -- "$meta" "$CANDIDATES/$new.meta"
+  sed -i "s/^id=.*/id=$new/" "$CANDIDATES/$new.meta"
+  tmp=$(mktemp "$ROOT/.candidates.XXXXXX")
+  awk -F'|' -v old="$old" -v new="$new" 'BEGIN {OFS="|"} $1 == old {$1=new} {print}' "$REGISTRY" > "$tmp"
+  mv "$tmp" "$REGISTRY"
+
+  for suffix in '' '-nether' '-end'; do
+    local old_conf="$SERVER/plugins/BlueMap/maps/${old}${suffix}.conf" new_conf="$SERVER/plugins/BlueMap/maps/${new}${suffix}.conf"
+    if [[ -f "$old_conf" ]]; then
+      sed -e "s/world: \"$old\"/world: \"$new\"/g" \
+          -e "s/Technical Pilot/$new/g" "$old_conf" > "$new_conf"
+      rm -- "$old_conf"
+    fi
+  done
+  if [[ -d "$SERVER/web/maps/$old_map" ]]; then mv -- "$SERVER/web/maps/$old_map" "$SERVER/web/maps/$new_map"; fi
+  if [[ -f "$SERVER/plugins/DHSupport/$old.sqlite" ]]; then
+    mv -- "$SERVER/plugins/DHSupport/$old.sqlite" "$SERVER/plugins/DHSupport/$new.sqlite"
+  fi
+  if [[ -f "$SERVER/plugins/DHSupport/config.yml" ]]; then
+    sed -i "s|{datadir}/$old.sqlite|{datadir}/$new.sqlite|g" "$SERVER/plugins/DHSupport/config.yml"
+  fi
+  if [[ "$(selected_id)" == "$old" ]]; then update_property level-name "$new"; fi
+  if [[ -f "$ACTIVE_RADIUS" && "$(selected_id)" == "$new" ]]; then candidate_radius "$new" > "$ACTIVE_RADIUS"; fi
+  printf 'Renamed candidate %s to %s; world data, BlueMap tiles and DH cache were preserved.\n' "$old" "$new"
+}
+
+start_server() {
+  if server_is_running; then echo 'Paper is already running.'; return 0; fi
+  local id packs
+  id=$(selected_id)
+  [[ -f "$SERVER/$id/datapacks/Terralith_26.1_v2.6.2.zip" && -f "$SERVER/$id/datapacks/tectonic_3.0.22.zip" ]] || { echo 'Selected world is missing required datapacks.' >&2; return 2; }
+  [[ -f "$PAPER_JAR" ]] || { echo 'Paper jar is missing.' >&2; return 2; }
+  [[ -x "$JAVA" ]] || { echo "Java executable not found: ${JAVA:-unset}. Set SEED_LAB_JAVA in config.env." >&2; return 2; }
+  mkdir -p "$STATE" "$ROOT/logs"
+  [[ -p "$FIFO" ]] || { rm -f "$FIFO"; mkfifo -m 600 "$FIFO"; }
+  nohup bash -c 'cd "$1"; fifo="$2"; shift 2; exec 9<> "$fifo"; exec "$@" < "$fifo"' \
+    _ "$SERVER" "$FIFO" "$JAVA" "-Xms$JAVA_XMS" "-Xmx$JAVA_XMX" -jar "$PAPER_JAR" --nogui >> "$LOG" 2>&1 &
+  local pid=$!
+  printf '%s\n' "$pid" > "$PIDFILE"
+  if ! (set +o pipefail; tail -n 0 -F --pid="$pid" "$LOG" | awk '/Done \(/ {ready=1; exit} END {if (!ready) exit 1}'); then
+    printf 'Paper did not reach ready state; inspect %s.\n' "$LOG" >&2
+    return 1
+  fi
+  local radius
+  radius=$(active_radius "$id")
+  send_console 'worldborder center 0 0'
+  send_console "worldborder set $((radius*2))"
+  printf 'Paper ready for %s (PID %s); applied %s-block world border before client join.\n' "$id" "$pid" "$((radius*2))"
+}
+
+stop_server() {
+  if ! server_is_running; then echo 'Paper is not running.'; return 0; fi
+  if [[ ! -p "$FIFO" ]]; then echo "Paper is running outside seed-lab; enter 'stop' in its server console." >&2; return 2; fi
+  printf 'stop\n' > "$FIFO"
+  echo 'Clean stop requested; check the server log for “All dimensions are saved”.'
+}
+
+COMMAND="${1:-help}"
+if [[ "${SEED_LAB_UI:-0}" != 1 && "$COMMAND" != list && "$COMMAND" != status && "$COMMAND" != help && "$COMMAND" != -h && "$COMMAND" != --help && "$COMMAND" != ui ]]; then
+  mkdir -p "$STATE"
+  exec 8>"$STATE/operation.lock"
+  if ! flock -n 8; then
+    echo 'An interactive seed-lab operation is active; use that console or wait for it to finish.' >&2
+    exit 2
+  fi
+  if [[ -f "$STATE/preparation.json" ]]; then
+    prep_stage=$(sed -n 's/.*"stage": "\([^"]*\)".*/\1/p' "$STATE/preparation.json" | head -n1)
+    case "$prep_stage" in
+      chunky|bluemap|dh)
+        echo "Preparation is paused or running at stage '$prep_stage'; reopen 'seed-lab ui' to resume or cancel safely." >&2
+        exit 2
+        ;;
+    esac
+  fi
+fi
+
+case "$COMMAND" in
+  help|-h|--help) usage ;;
+  ui) exec python3 "$ROOT/scripts/seed-lab-ui.py" ;;
+  list) list_candidates ;;
+  create) shift; create_candidate "$@" ;;
+  maps-config) shift; repair_map_configs "${1:-}" ;;
+  select) shift; select_candidate "${1:-}" ;;
+  start) start_server ;;
+  stop) stop_server ;;
+  send) shift; [[ $# -gt 0 ]] || { echo 'Provide a Paper console command.' >&2; exit 2; }; send_console "$@" ;;
+  status)
+    id=$(selected_id); map=$(map_id "$id")
+    if server_is_running; then printf 'Paper running (PID %s), candidate %s.\n' "$(<"$PIDFILE")" "$id"; else printf 'Paper stopped, selected candidate %s.\n' "$id"; fi
+    printf 'Server: %s:%s\nBlueMap: http://%s:%s/#%s:0:64:0:512:0:0:0:0:perspective\n' "$MINECRAFT_HOST" "$MINECRAFT_PORT" "$BLUEMAP_HOST" "$BLUEMAP_PORT" "$map"
+    ;;
+  boundary)
+    id=$(selected_id); radius=$(active_radius "$id"); diameter=$((radius*2))
+    send_console "worldborder center 0 0"
+    send_console "worldborder set $diameter"
+    printf 'Applied %s-block diameter world border for %s.\n' "$diameter" "$id"
+    ;;
+  pregenerate)
+    id=$(selected_id); configured=$(candidate_radius "$id"); radius="${2:-$(active_radius "$id")}"
+    [[ "$radius" =~ ^[0-9]+$ ]] && (( radius >= 128 && radius <= configured && radius <= MAX_RADIUS_BLOCKS )) || { echo "Radius must be 128..$configured blocks and no greater than configured maximum $MAX_RADIUS_BLOCKS; larger generation is not authorized by this candidate." >&2; exit 2; }
+    printf '%s\n' "$radius" > "$ACTIVE_RADIUS"
+    send_console "worldborder center 0 0"
+    send_console "worldborder set $((radius*2))"
+    send_console "bluemap freeze $(map_id "$id")"
+    send_console "chunky start $id square 0 0 $radius"
+    printf 'Started square Chunky radius %s blocks for %s. Check progress; map is frozen until render.\n' "$radius" "$id"
+    ;;
+  progress)
+    id=$(selected_id); send_console 'chunky progress'; send_console "dhs pregen status $id"; send_console 'bluemap'
+    tail -n 18 "$LOG"
+    ;;
+  pause) send_console 'chunky pause' ;;
+  resume) send_console 'chunky continue' ;;
+  cancel) send_console 'chunky cancel' ;;
+  render)
+    id=$(selected_id); map=$(map_id "$id"); send_console "bluemap unfreeze $map"; send_console "bluemap update $map"
+    printf 'Resumed BlueMap and requested update for %s.\n' "$map"
+    ;;
+  lod-start)
+    id=$(selected_id); radius=$(active_radius "$id"); chunks=$((radius/16))
+    send_console "dhs pregen start $id 0 0 $chunks"
+    printf 'Started DH LOD pregen for %s with %s-chunk radius (from %s-block candidate radius); chunk creation is disabled in DH config.\n' "$id" "$chunks" "$radius"
+    ;;
+  lod-status) id=$(selected_id); send_console "dhs pregen status $id" ;;
+  lod-stop) id=$(selected_id); send_console "dhs pregen stop $id" ;;
+  retain)
+    id="${2:-}"; [[ -f "$CANDIDATES/$id.meta" ]] || { echo "Unknown candidate $id." >&2; exit 2; }
+    sed -i 's/^status=.*/status=retained/' "$CANDIDATES/$id.meta"; echo "Marked $id retained."
+    ;;
+  rename) shift; rename_candidate "${1:-}" "${2:-}" ;;
+  remove)
+    id="${2:-}"
+    [[ -f "$CANDIDATES/$id.meta" ]] || candidate_line "$id" >/dev/null 2>&1 || { echo "Unknown candidate $id (not registered or staged)." >&2; exit 2; }
+    safe_map=$(map_id "$id")
+    if server_is_running; then
+      [[ "$(selected_id)" != "$id" ]] || { echo 'Stop Paper before removing the selected candidate.' >&2; exit 2; }
+      [[ ! -e "$CANDIDATES/$id.meta" && ! -e "$SERVER/$id" && ! -e "$SERVER/web/maps/$safe_map" && ! -e "$SERVER/plugins/DHSupport/$id.sqlite" && ! -e "$SERVER/plugins/BlueMap/maps/$id.conf" && ! -e "$SERVER/plugins/BlueMap/maps/${id}-nether.conf" && ! -e "$SERVER/plugins/BlueMap/maps/${id}-end.conf" ]] || { echo 'Stop Paper before removing staged world or cache data.' >&2; exit 2; }
+    fi
+    printf 'Permanently delete %s, including its world, BlueMap tiles, DH cache, and seed-register entry? [y/N] ' "$id"
+    read -r confirmation
+    [[ "${confirmation,,}" == y || "${confirmation,,}" == yes ]] || { echo 'Cancelled.'; exit 1; }
+    rm -rf -- "$SERVER/$id" "$SERVER/web/maps/$safe_map" "$SERVER/plugins/DHSupport/$id.sqlite"
+    rm -f -- "$SERVER/plugins/BlueMap/maps/$id.conf" "$SERVER/plugins/BlueMap/maps/${id}-nether.conf" "$SERVER/plugins/BlueMap/maps/${id}-end.conf" "$CANDIDATES/$id.meta"
+    tmp=$(mktemp "$ROOT/.candidates.XXXXXX")
+    awk -F'|' -v id="$id" '$1 != id' "$REGISTRY" > "$tmp"
+    mv "$tmp" "$REGISTRY"
+    if [[ "$(selected_id)" == "$id" ]]; then
+      update_property level-name world
+      update_property level-seed ''
+      rm -f -- "$ACTIVE_RADIUS"
+    fi
+    echo "Deleted candidate $id, including its world, BlueMap tiles, DH cache, metadata, and seed-register entry."
+    ;;
+  nether-pregenerate)
+    id=$(selected_id); configured=$(candidate_radius "$id"); radius="${2:-$(active_radius "$id")}"
+    [[ "$radius" =~ ^[0-9]+$ ]] && (( radius >= 128 && radius <= configured && radius <= MAX_RADIUS_BLOCKS )) || { echo "Radius must be 128..$configured blocks and no greater than configured maximum $MAX_RADIUS_BLOCKS; larger generation is not authorized by this candidate." >&2; exit 2; }
+    if server_is_running; then
+      send_console 'chunky progress'
+      sleep 1
+      if rg -q "Task running for minecraft:the_nether|Task paused for minecraft:the_nether" "$LOG"; then echo 'A Nether Chunky task is already running or paused; use nether-progress, nether-pause/resume or nether-cancel.' >&2; exit 2; fi
+    fi
+    send_console 'chunky world minecraft:the_nether'
+    send_console 'chunky shape square'
+    send_console 'chunky center 0 0'
+    send_console 'chunky radius' "$radius"
+    send_console "bluemap freeze epicnorthscapes_nether"
+    send_console 'chunky start'
+    printf 'Started Nether-only square Chunky radius %s blocks for %s. Nether map is frozen until nether-render.\n' "$radius" "$id"
+    ;;
+  nether-progress)
+    send_console 'chunky progress'
+    send_console 'bluemap'
+    tail -n 18 "$LOG"
+    ;;
+  nether-pause) send_console 'chunky world minecraft:the_nether'; send_console 'chunky pause' ;;
+  nether-resume) send_console 'chunky world minecraft:the_nether'; send_console 'chunky continue' ;;
+  nether-cancel) send_console 'chunky world minecraft:the_nether'; send_console 'chunky cancel' ;;
+  nether-render)
+    send_console 'bluemap unfreeze epicnorthscapes_nether'
+    send_console 'bluemap update epicnorthscapes_nether'
+    printf 'Resumed Nether BlueMap and requested update for epicnorthscapes_nether.\n'
+    ;;
+  *) usage; exit 2 ;;
+esac
